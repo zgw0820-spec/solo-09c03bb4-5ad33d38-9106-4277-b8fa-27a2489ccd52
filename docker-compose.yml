@@ -1,0 +1,54 @@
+services:
+  netflow-collector:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: netflow-v9-reconciler:latest
+    container_name: netflow-v9-reconciler
+    restart: unless-stopped
+    ports:
+      # FastAPI control plane + sample scenario API
+      - "8000:8000/tcp"
+      # Real NetFlow v9 UDP ingestion
+      - "9995:9995/udp"
+    environment:
+      HTTP_HOST: "0.0.0.0"
+      HTTP_PORT: "8000"
+      UDP_HOST: "0.0.0.0"
+      UDP_PORT: "9995"
+      # Per-lane defaults (individual lanes can be overridden via PUT /api/lanes/config)
+      GAP_TIMEOUT_SECONDS: "2.0"
+      MAX_BUFFER_PACKETS: "64"
+      BUFFER_FULL_POLICY: "seal_early"   # or "drop_excess"
+      SWEEP_INTERVAL_MS: "50"
+      LIST_CAP: "5000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2).status == 200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      start_period: 5s
+      retries: 5
+
+  # Optional one-shot sample sender on the same network.
+  #   docker compose --profile samples run --rm sample-sender \
+  #       python scripts/send_samples.py --scenario loss_refresh \
+  #       --target-host netflow-collector --target-port 9995 --api-base http://netflow-collector:8000
+  sample-sender:
+    image: netflow-v9-reconciler:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["samples"]
+    depends_on:
+      - netflow-collector
+    command:
+      - python
+      - scripts/send_samples.py
+      - --scenario
+      - loss_refresh
+      - --target-host
+      - netflow-collector
+      - --target-port
+      - "9995"
+      - --api-base
+      - http://netflow-collector:8000
