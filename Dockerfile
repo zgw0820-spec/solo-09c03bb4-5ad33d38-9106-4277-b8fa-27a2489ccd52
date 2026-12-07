@@ -14,6 +14,10 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY app /app/app
 COPY scripts /app/scripts
 
+# Runtime spill directory for the resident-ledger cap; owned by the
+# unprivileged user so the named compose volume inherits writable ownership.
+RUN mkdir -p /app/.spill-ledgers
+
 # Run as an unprivileged user (all published ports are > 1024).
 RUN useradd --create-home --uid 10001 netflow \
     && chown -R netflow:netflow /app

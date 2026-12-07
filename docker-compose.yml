@@ -22,6 +22,18 @@ services:
       BUFFER_FULL_POLICY: "seal_early"   # or "drop_excess"
       SWEEP_INTERVAL_MS: "50"
       LIST_CAP: "5000"
+      # Resident-ledger cap: once more than this many full ledgers are in
+      # memory, quiet lanes (no pending gap / no staged packets) are spilled
+      # to SPILL_DIR and their memory released. 0 disables automatic eviction.
+      MAX_RESIDENT_LANES: "12"
+      # Process-local spill directory inside the container (owned by the
+      # non-root user); files are only valid for this process and are purged
+      # on startup. Override to a mounted volume if desired.
+      SPILL_DIR: "/app/.spill-ledgers"
+    volumes:
+      # Persist spill files across container recreations on the host, though
+      # they are only re-used within the same running process by design.
+      - spill-ledgers:/app/.spill-ledgers
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2).status == 200 else 1)"]
       interval: 10s
@@ -52,3 +64,7 @@ services:
       - "9995"
       - --api-base
       - http://netflow-collector:8000
+
+volumes:
+  spill-ledgers:
+

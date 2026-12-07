@@ -32,7 +32,7 @@ from __future__ import annotations
 import logging
 import time
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from . import netflow9 as nf
@@ -44,6 +44,7 @@ from .netflow9 import (
     TemplateFlowset,
     decode_data_body,
 )
+from .spill import SpillController, SpillStore, SpilledRecord
 
 log = logging.getLogger("netflow.lanes")
 
@@ -143,6 +144,11 @@ class Lane:
         self.created_at = now
         self.last_activity_at = now
 
+        #: Monotonic mutation version used by the spill commit CAS: every
+        #: ingestion / seal / config change bumps it so a slow disk dump can
+        #: detect that the ledger advanced while bytes were being written.
+        self.revision = 0
+
         # Sequence ledger. ``next_seq`` is the smallest sequence that has
         # not yet reached a final disposition.
         self.has_baseline = False
@@ -233,6 +239,7 @@ class Lane:
     def ingest(self, pkt: Packet, now: Optional[float] = None) -> Dict[str, Any]:
         now = self._now() if now is None else now
         self.last_activity_at = now
+        self.revision += 1
         self.counters["datagrams"] += 1
         s = pkt.seq
 
@@ -508,6 +515,7 @@ class Lane:
             self.gap_deadline = None
             return {"reason": reason, "sequences": [], "at": now, "count": 0}
 
+        self.revision += 1
         lo = self.next_seq
         hi = max(self.buffer)
 
@@ -623,15 +631,30 @@ class LaneManager:
         *,
         clock: Callable[[], float] = time.monotonic,
         list_cap: int = LIST_CAP,
+        max_resident_lanes: int = 0,
+        spill_store: Optional[SpillStore] = None,
     ) -> None:
         self.default_config = default_config or LaneConfig()
         self.default_config.validate()
         self._clock = clock
         self.list_cap = list_cap
+        #: Configurable cap on resident ledgers. 0 (default) disables
+        #: automatic eviction so the original in-memory behaviour is intact.
+        self.max_resident_lanes = max(0, int(max_resident_lanes))
+        #: Ledgers successfully spilled to disk, keyed by lane key. The
+        #: record carries a cached snapshot for read-only queries.
+        self.spilled: Dict[Tuple[str, int], SpilledRecord] = {}
+        self.spill_store = spill_store
+        self.spill = SpillController(self, spill_store)
+        self.last_eviction: Optional[Dict[str, Any]] = None
         self.lanes: Dict[Tuple[str, int], Lane] = {}
         self.datagrams_total = 0
         self.parse_errors_total = 0
         self.events: Deque[Dict[str, Any]] = deque(maxlen=500)
+
+    def residency_counts(self) -> Dict[str, int]:
+        """Actual resident / spilled / unavailable lane counts."""
+        return self.spill.counts()
 
     @staticmethod
     def key(sender_ip: str, source_id: int) -> Tuple[str, int]:
@@ -652,6 +675,7 @@ class LaneManager:
                 clock=self._clock,
                 list_cap=self.list_cap,
             )
+            lane.revision = 1
             self.lanes[self.key(sender_ip, source_id)] = lane
             self.events.append({
                 "at": self._clock(),
@@ -661,17 +685,63 @@ class LaneManager:
             })
         else:
             lane.config.update(**changes)
+            lane.revision += 1
         return lane
 
+    async def configure_lane_async(self, sender_ip: str, source_id: int,
+                                   **changes: Any) -> Lane:
+        """Config entry point that also serves spilled/loading keys.
+
+        A resident lane is updated immediately (original logic, call order).
+        A spilled key is loaded first with the change queued FIFO behind any
+        packets already waiting, so config modifications are never lost or
+        applied out of order.
+        """
+        key = self.key(sender_ip, source_id)
+        if key in self.lanes or key not in self.spilled:
+            return self.configure_lane(sender_ip, source_id, **changes)
+        return await self.spill.apply_config(key, changes)
+
     def remove_lane(self, sender_ip: str, source_id: int) -> bool:
-        return self.lanes.pop(self.key(sender_ip, source_id), None) is not None
+        key = self.key(sender_ip, source_id)
+        existed = self.lanes.pop(key, None) is not None
+        had_spilled = key in self.spilled
+        # Coordinate with an in-flight spill/load and delete any spilled
+        # copy so a reset ledger can never be revived from disk.
+        self.spill.on_key_removed(key)
+        return existed or had_spilled
+
+    async def reset_key_async(self, sender_ip: str, source_id: int) -> bool:
+        key = self.key(sender_ip, source_id)
+        if key in self.lanes:
+            # Resident (including a lane whose spill write is in flight):
+            # reset through the original synchronous path immediately; the
+            # spill commit CAS aborts the stale write.
+            return self.remove_lane(sender_ip, source_id)
+        if key in self.spilled or any(
+            st.load_task is not None or st.spill_task is not None
+            for st in [self.spill.states.get(key)] if st is not None
+        ):
+            return await self.spill.submit_reset(key)
+        return self.remove_lane(sender_ip, source_id)
 
     def reset(self, sender_ip: Optional[str] = None, source_id: Optional[int] = None) -> int:
         if sender_ip is not None and source_id is not None:
             return 1 if self.remove_lane(sender_ip, source_id) else 0
-        count = len(self.lanes)
-        self.lanes.clear()
+        count = len(self.lanes) + len(self.spilled)
+        for key in list(self.lanes.keys()):
+            self.lanes.pop(key, None)
+            self.spill.on_key_removed(key)
+        for key in list(self.spilled.keys()):
+            self.spill.on_key_removed(key)
+        # Neutralise any in-flight load/spill tasks for keys that vanished.
+        for st in self.spill.states.values():
+            st.generation += 1
+            st.mailbox.clear()
         return count
+
+    async def reset_all_async(self) -> int:
+        return self.reset()
 
     def ingest_datagram(self, sender_ip: str, data: bytes) -> Dict[str, Any]:
         self.datagrams_total += 1
@@ -689,6 +759,16 @@ class LaneManager:
             return {"ok": False, "error": str(exc), "sender_ip": sender_ip}
 
         lane = self.get_lane(sender_ip, pkt.source_id)
+        if lane is None and self.key(sender_ip, pkt.source_id) in self.spilled:
+            # Ledger is on disk (or its last read failed). Queue the parsed
+            # datagram for the FIFO load-and-drain path; never create a new
+            # ledger for a key whose spilled copy exists.
+            result = self.spill.submit_packet(self.key(sender_ip, pkt.source_id), pkt)
+            result["ok"] = True
+            result["sender_ip"] = sender_ip
+            result["source_id"] = pkt.source_id
+            return result
+
         if lane is None:
             lane = Lane(
                 sender_ip,
@@ -718,22 +798,92 @@ class LaneManager:
                 })
         return fired
 
+    def lane_view(self, sender_ip: str, source_id: int) -> Tuple[Optional[Dict[str, Any]], int]:
+        """Read-only single-lane view.
+
+        Querying never loads a spilled ledger: a spilled key is served from
+        the snapshot cached at spill time. Returns ``(snapshot, http_status)``
+        where status is 200/404/503.
+        """
+        key = self.key(sender_ip, source_id)
+        lane = self.lanes.get(key)
+        if lane is not None:
+            snap = lane.snapshot()
+            snap["residency"] = "resident"
+            return snap, 200
+        rec = self.spilled.get(key)
+        if rec is not None:
+            if rec.load_error:
+                return {
+                    "sender_ip": sender_ip,
+                    "source_id": source_id,
+                    "key": f"{sender_ip}:{source_id}",
+                    "residency": "unavailable",
+                    "error": rec.load_error,
+                    "spill": rec.info(),
+                }, 503
+            snap = dict(rec.snapshot)
+            snap["residency"] = "spilled"
+            snap["spill_info"] = rec.info()
+            return snap, 200
+        return None, 404
+
     def all_snapshots(self) -> List[Dict[str, Any]]:
-        return [lane.snapshot() for lane in sorted(
-            self.lanes.values(), key=lambda l: (l.sender_ip, l.source_id)
-        )]
+        """Every lane: resident live snapshots plus spilled cached ones.
+
+        Spilled ledgers are reported from their spill-time snapshot; this
+        never reads disk and never loads a lane resident.
+        """
+        views: List[Tuple[str, int, Dict[str, Any]]] = []
+        for lane in self.lanes.values():
+            snap = lane.snapshot()
+            snap["residency"] = "resident"
+            views.append((lane.sender_ip, lane.source_id, snap))
+        for key, rec in self.spilled.items():
+            if rec.load_error:
+                snap = {
+                    "sender_ip": key[0],
+                    "source_id": key[1],
+                    "key": f"{key[0]}:{key[1]}",
+                    "residency": "unavailable",
+                    "error": rec.load_error,
+                    "spill_info": rec.info(),
+                }
+            else:
+                snap = dict(rec.snapshot)
+                snap["residency"] = "spilled"
+                snap["spill_info"] = rec.info()
+            views.append((key[0], key[1], snap))
+        return [snap for _ip, _sid, snap in sorted(views, key=lambda v: (v[0], v[1]))]
 
     def interfaces_snapshot(self) -> Dict[str, Any]:
+        """Per-interface accounts across resident *and* spilled lanes.
+
+        Spilled accounts come from the cached spill snapshot only; the
+        spilled ledgers are never batch-loaded back into memory.
+        """
         per_lane: List[Dict[str, Any]] = []
         totals: Dict[int, int] = {}
+
+        def _add(d: Dict[str, Any], residency: str) -> None:
+            d = dict(d)
+            d["residency"] = residency
+            per_lane.append(d)
+            if_index = int(d["if_index"])
+            totals[if_index] = totals.get(if_index, 0) + int(d.get("confirmed_bytes", 0))
+
         for lane in self.lanes.values():
             for acct in lane.interfaces.values():
-                d = acct.to_dict()
-                per_lane.append(d)
-                totals[acct.if_index] = totals.get(acct.if_index, 0) + acct.confirmed_bytes
+                _add(acct.to_dict(), "resident")
+        for rec in self.spilled.values():
+            if rec.load_error:
+                continue
+            for acct in rec.snapshot.get("interfaces", []):
+                _add(acct, "spilled")
         return {
             "interfaces": sorted(per_lane, key=lambda d: (d["sender_ip"], d["source_id"], d["if_index"])),
             "total_confirmed_bytes_by_if_index": dict(sorted(totals.items())),
+            "residency_counts": self.residency_counts(),
         }
 
     def lists_snapshot(self) -> Dict[str, Any]:
@@ -747,20 +897,35 @@ class LaneManager:
         )
         lanes = []
         merged_attributed: Dict[str, List[Dict[str, Any]]] = {name: [] for name in list_names}
-        for lane in self.lanes.values():
-            snap = lane.snapshot()
-            lanes.append({
-                "sender_ip": lane.sender_ip,
-                "source_id": lane.source_id,
-                "key": snap["key"],
-                **{name: snap[name] for name in list_names},
-                "unmetered_reasons": snap["unmetered_reasons"],
-            })
+
+        def _absorb(sender_ip: str, source_id: int, snap: Dict[str, Any], residency: str,
+                    extra: Optional[Dict[str, Any]] = None) -> None:
+            entry: Dict[str, Any] = {
+                "sender_ip": sender_ip,
+                "source_id": source_id,
+                "key": snap.get("key", f"{sender_ip}:{source_id}"),
+                "residency": residency,
+                **{name: snap.get(name, []) for name in list_names},
+                "unmetered_reasons": snap.get("unmetered_reasons", {}),
+            }
+            if extra:
+                entry.update(extra)
+            lanes.append(entry)
             for name in list_names:
                 merged_attributed[name].extend(
-                    {"sender_ip": lane.sender_ip, "source_id": lane.source_id, "seq": s}
-                    for s in snap[name]
+                    {"sender_ip": sender_ip, "source_id": source_id, "seq": s}
+                    for s in snap.get(name, [])
                 )
+
+        for lane in self.lanes.values():
+            _absorb(lane.sender_ip, lane.source_id, lane.snapshot(), "resident")
+        for key, rec in self.spilled.items():
+            if rec.load_error:
+                _absorb(key[0], key[1], {}, "unavailable",
+                        extra={"error": rec.load_error})
+            else:
+                _absorb(key[0], key[1], rec.snapshot, "spilled",
+                        extra={"spill_info": rec.info()})
         return {"lanes": lanes, "merged": merged_attributed}
 
     def state_snapshot(self) -> Dict[str, Any]:
@@ -770,6 +935,9 @@ class LaneManager:
                 "parse_errors_total": self.parse_errors_total,
                 "lane_count": len(self.lanes),
                 "default_config": self.default_config.as_dict(),
+                **self.residency_counts(),
+                "max_resident_lanes": self.max_resident_lanes,
+                "spill": self.spill.status_report(),
             },
             "lanes": self.all_snapshots(),
             "interfaces": self.interfaces_snapshot(),

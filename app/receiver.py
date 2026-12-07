@@ -51,7 +51,8 @@ async def start_udp(manager: LaneManager, host: str, port: int):
 
 
 async def sweep_loop(manager: LaneManager, interval_seconds: float) -> None:
-    """Periodically expire gap waits and seal timed-out gaps."""
+    """Periodically expire gap waits, seal timed-out gaps and enforce the
+    resident-ledger cap by spilling eligible quiet lanes to disk."""
     while True:
         await asyncio.sleep(max(0.01, interval_seconds))
         try:
@@ -67,3 +68,22 @@ async def sweep_loop(manager: LaneManager, interval_seconds: float) -> None:
                 )
         except Exception:  # noqa: BLE001
             log.exception("gap sweep failed")
+        try:
+            report = await manager.spill.evict_if_needed()
+            if report.get("ran") and report.get("evicted"):
+                log.info(
+                    "resident cap eviction spilled %s lane(s): %s (counts=%s)",
+                    len(report["evicted"]),
+                    [f"{e['sender_ip']}/{e['source_id']}" for e in report["evicted"]],
+                    report.get("counts"),
+                )
+            elif report.get("ran") and report.get("reason") in (
+                "no_spillable_lane", "write_failed", "retained_busy", "cancelled_reset"
+            ):
+                log.warning(
+                    "resident cap over limit but no spill completed: reason=%s retained_over_cap=%s errors=%s",
+                    report.get("reason"), report.get("retained_over_cap"),
+                    [f.get("error") for f in report.get("failed", [])],
+                )
+        except Exception:  # noqa: BLE001
+            log.exception("spill eviction sweep failed")

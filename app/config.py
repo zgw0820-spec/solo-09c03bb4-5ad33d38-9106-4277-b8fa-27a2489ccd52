@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import tempfile
+import uuid
 from dataclasses import dataclass
+from pathlib import Path
 
 from .lanes import VALID_POLICIES, LaneConfig
 
@@ -22,6 +25,13 @@ def _int(name: str, default: int) -> int:
         return default
 
 
+def _bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 @dataclass(frozen=True)
 class Settings:
     http_host: str = os.getenv("HTTP_HOST", "0.0.0.0")
@@ -34,6 +44,21 @@ class Settings:
     sweep_interval_seconds: float = _float("SWEEP_INTERVAL_MS", "50") / 1000.0
     list_cap: int = _int("LIST_CAP", 5000)
 
+    # --- resident ledger cap + spill-to-disk (process-local) -------------
+    #: Maximum number of fully resident lane ledgers. 0 = unlimited
+    #: (the original behaviour; spill endpoints stay usable manually).
+    max_resident_lanes: int = _int("MAX_RESIDENT_LANES", 0)
+    #: Directory for spilled ledger JSON. Empty => a fresh per-process
+    #: directory under the system temp area (process-local by construction).
+    spill_dir: str = os.getenv("SPILL_DIR", "")
+    #: Test/demo knobs: inject delay (ms) into spill file writes/reads so
+    #: concurrency during slow disk I/O can be exercised deterministically.
+    spill_slow_write_ms: int = _int("SPILL_SLOW_WRITE_MS", 0)
+    spill_slow_read_ms: int = _int("SPILL_SLOW_READ_MS", 0)
+    #: Fault injection: make every spill write/read fail (demo + tests).
+    spill_fail_writes: bool = _bool("SPILL_FAIL_WRITES", False)
+    spill_fail_reads: bool = _bool("SPILL_FAIL_READS", False)
+
     def default_lane_config(self) -> LaneConfig:
         policy = self.buffer_full_policy
         if policy not in VALID_POLICIES:
@@ -45,6 +70,21 @@ class Settings:
         )
         cfg.validate()
         return cfg
+
+    def resolved_spill_dir(self) -> tuple[Path, bool]:
+        """Return ``(directory, managed)``.
+
+        A configured directory is used as-is (the operator owns it); an
+        empty setting yields a unique per-process run directory that the
+        spill controller removes on shutdown.
+        """
+        raw = self.spill_dir.strip()
+        if raw:
+            return Path(raw), False
+        path = Path(tempfile.gettempdir()) / "netflow-v9-spill" / (
+            f"run-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        )
+        return path, True
 
 
 settings = Settings()

@@ -7,3 +7,5 @@ venv/
 .mypy_cache/
 .DS_Store
 *.log
+# Process-local spill ledgers (runtime data, never committed)
+.spill-ledgers/
